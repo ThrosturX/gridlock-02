@@ -24,6 +24,17 @@ clang++ -std=c++17 -O2 gridlock.cpp -o gridlock \
 
 The game uses macOS frameworks and needs no extra assets or libraries.
 
+## Run it on Linux
+
+The build uses Clang, pkg-config, SDL2, libepoxy, Cairo and Pango. Set `CXX` to choose another C++ compiler. Run this command from the checkout.
+
+```sh
+./build-linux.sh && ./gridlock
+```
+
+The game needs an OpenGL 4.1 core driver. Press **F11** for fullscreen.
+Linux saves are stored in `$XDG_DATA_HOME/GRIDLOCK 02/save.txt`, defaulting to `~/.local/share/GRIDLOCK 02/save.txt`.
+
 ## First ride
 
 Press **G** to grab your skateboard, **W** to push and **Space** to ollie. Land a trick or wreck a car, then hit **Z** to watch the replay.
@@ -42,4 +53,4 @@ Press **G** to grab your skateboard, **W** to push and **Space** to ollie. Land 
 | Tab | Show all controls |
 | Esc | Pause |
 
-Progress is saved in `~/Library/Application Support/GRIDLOCK 02/save.txt`.
+On macOS, progress is saved in `~/Library/Application Support/GRIDLOCK 02/save.txt`.

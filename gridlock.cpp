@@ -34,10 +34,9 @@
 //    replays - pickups - jobs - screens and saved progress - game loop and window
 // ============================================================================
 
-#ifndef __APPLE__
-#error "This build targets macOS (Cocoa + OpenGL + Core Audio through the system frameworks)."
-#endif
-
+#if defined(__linux__)
+#include "gridlock-linux.h"
+#elif defined(__APPLE__)
 #define GL_SILENCE_DEPRECATION
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -47,10 +46,13 @@
 #include <OpenGL/gl3.h>
 #include <OpenGL/gl3ext.h>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#else
+#error "This build supports macOS and Linux."
+#endif
+#include <fcntl.h>
 #include <pwd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -3504,6 +3506,16 @@ static const char *F_COND = "HelveticaNeue-CondensedBlack", *F_HELV = "Helvetica
                   *F_FUTURA = "Futura-CondensedExtraBold", *F_COPPER = "Copperplate-Bold", *F_BRUSH = "BrushScriptMT", *F_ROCK = "Rockwell-Bold",
                   *F_CHALK = "Chalkduster", *F_VCR = "Menlo-Bold";
 
+#ifdef __APPLE__
+static CTFontRef glyphFont(const char *name, double size) {
+  CFStringRef s = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8);
+  CTFontRef f = CTFontCreateWithName(s, size, nullptr);
+  CFRelease(s);
+  return f;
+}
+static void releaseGlyphFont(CTFontRef f) { CFRelease(f); }
+#endif
+
 struct Paint {  // thin drawing helper around a CGContext, y up, pixels
   CGContextRef g;
   float w, h;
@@ -3549,6 +3561,9 @@ struct Paint {  // thin drawing helper around a CGContext, y up, pixels
   // Centred text, shrunk to fit maxW. align: -1 left, 0 centre, 1 right. outline > 0 draws a stroke behind the fill.
   void text(const char *s, const char *font, float size, float x, float y, unsigned c, float maxW = 1e9f, int align = 0, unsigned oc = 0, float outline = 0,
             float rot = 0) {
+#ifdef __linux__
+    linuxPaintText(g, s, font, size, x, y, c, maxW, align, oc, outline, rot);
+#else
     CFStringRef fs = CFStringCreateWithCString(nullptr, font, kCFStringEncodingUTF8), str = CFStringCreateWithCString(nullptr, s, kCFStringEncodingUTF8);
     for (int pass = 0; pass < 2; pass++) {
       CTFontRef f = CTFontCreateWithName(fs, size, nullptr);
@@ -3587,6 +3602,7 @@ struct Paint {  // thin drawing helper around a CGContext, y up, pixels
     }
     CFRelease(fs);
     CFRelease(str);
+#endif
   }
 };
 
@@ -3636,6 +3652,9 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
                    nullptr);  // all sizes at once, and every page waited for: else the driver keeps two more copies of the lot, 400 MB
     for (size_t k = 0; k < page.size(); k++) {
       uint8_t *px = page[k];
+#ifdef __linux__
+      CGContextRelease(ctx[k]);  // Converts Cairo's native channels to premultiplied RGBA.
+#endif
       for (size_t i = 0; i < BYTES; i += 4) {
         int a = px[i + 3];
         if (a && a < 255)
@@ -3643,7 +3662,9 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
       }
       glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, (GLint)k, N, N, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
       glFinish();
+#ifdef __APPLE__
       CGContextRelease(ctx[k]);
+#endif
       munmap(px, BYTES);
     }  // from the system and back to it: freed the usual way these pages would stay with the program
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
@@ -3683,9 +3704,7 @@ struct UI {
     const char *names[] = {F_COND, F_MARK, F_VCR};
     int cx = 4, cy = 4, row = 0;
     for (int f = 0; f < T_COUNT; f++) {
-      CFStringRef s = CFStringCreateWithCString(nullptr, names[f], kCFStringEncodingUTF8);
-      CTFontRef ft = CTFontCreateWithName(s, BAKE, nullptr);
-      CFRelease(s);
+      CTFontRef ft = glyphFont(names[f], BAKE);
       cap[f] = (float)CTFontGetCapHeight(ft) / BAKE;
       for (int c = 32; c < 127; c++) {
         UniChar u = (UniChar)c;
@@ -3715,7 +3734,7 @@ struct UI {
         cx += w + 4;
         row = std::max(row, h);
       }
-      CFRelease(ft);
+      releaseGlyphFont(ft);
     }
     words();
     CGContextRelease(g);
@@ -42324,7 +42343,11 @@ struct Mixer {
   Radio radio;
   std::atomic<bool> music{true};
   std::atomic<int> station{0};
+#ifdef __linux__
+  SDL_AudioDeviceID unit = 0;
+#else
   AudioUnit unit = nullptr;
+#endif
   std::vector<Wave> bank[SX_N];
   std::atomic<bool> up[SX_N] = {}, songUp{false}, talkUp{false};
   Wave song, babble[4];
@@ -43356,6 +43379,11 @@ struct Audio : Mixer {
     while (!unit && !settled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Mixer::render(L, Rr, n);
   }  // offline: waits for the sounds to be made
+#ifdef __linux__
+  static void cb(void *self, Uint8 *stream, int bytes);
+  void start();
+  void stop();
+#else
   static OSStatus cb(void *self, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32 n, AudioBufferList *io) {
     if (io->mNumberBuffers < 2) {
       for (UInt32 i = 0; i < io->mNumberBuffers; i++) memset(io->mBuffers[i].mData, 0, io->mBuffers[i].mDataByteSize);
@@ -43398,6 +43426,7 @@ struct Audio : Mixer {
     join();
     radio.stop();
   }
+#endif
   ~Audio() { stop(); }
 };
 static Audio snd;
@@ -69152,9 +69181,7 @@ struct Ink {
     static const float E[FN_N] = {60, 64, 104, 76, 80, 52}, RM[FN_N] = {11, 10, 15, 12, 13, 9};
     std::vector<CTFontRef> fonts;
     for (int f = 0; f < FN_N; f++) {
-      CFStringRef s = CFStringCreateWithCString(nullptr, names[f], kCFStringEncodingUTF8);
-      CTFontRef ft = CTFontCreateWithName(s, E[f] * SS, nullptr);
-      CFRelease(s);
+      CTFontRef ft = glyphFont(names[f], E[f] * SS);
       fonts.push_back(ft);
       em[f] = E[f];
       rim[f] = RM[f];
@@ -69255,7 +69282,7 @@ struct Ink {
       j.out->v1 = (float)(j.y + j.h) / NH;
     });
     for (int c = 'a'; c <= 'z'; c++) gl[FN_STEN][c - 32] = gl[FN_STEN][c - 64];
-    for (auto f : fonts) CFRelease(f);
+    for (auto f : fonts) releaseGlyphFont(f);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     tex = makeTex(N, NH, GL_R8, GL_RED, GL_UNSIGNED_BYTE, out.data());
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
@@ -69862,6 +69889,11 @@ struct KeySheet {
   std::vector<KeyGroup> all;
 };  // brief: the strip at the foot of the screen, most important first
 static const KeySheet &keySheet(int g) {
+#ifdef __linux__
+  static constexpr const char *fullscreen = "F11";
+#else
+  static constexpr const char *fullscreen = "CMD F";
+#endif
   static const KeyGroup GAME = {"GAME",
                                 {{"M", "City map"},
                                  {"TAB", "This list"},
@@ -69869,7 +69901,7 @@ static const KeySheet &keySheet(int g) {
                                  {"Z", "Replay"},
                                  {"C", "Camera"},
                                  {"B", "Music on / off"},
-                                 {"CMD F", "Full screen"}}},
+                                 {fullscreen, "Full screen"}}},
                         DIAL = {"GAME",
                                 {{"M", "City map"},
                                  {"TAB", "This list"},
@@ -69877,7 +69909,7 @@ static const KeySheet &keySheet(int g) {
                                  {"Z", "Replay"},
                                  {"C", "Camera"},
                                  {"B", "Next radio station"},
-                                 {"CMD F", "Full screen"}}};
+                                 {fullscreen, "Full screen"}}};
   static const KeySheet S[GU_N] = {
       {"ON FOOT",
        IC_WALK,
@@ -72441,12 +72473,20 @@ struct Saves {
   }  // result: 1 written, 2 not
 
   static std::string folder() {
+#ifdef __linux__
+    const char *data = getenv("XDG_DATA_HOME");
+    if (data && *data == '/') return std::string(data) + "/GRIDLOCK 02";
+#endif
     const char *h = getenv("HOME");
     if (!h || *h != '/') {
       const passwd *w = getpwuid(getuid());
       h = w ? w->pw_dir : nullptr;
     }
+#ifdef __linux__
+    return h && *h == '/' ? std::string(h) + "/.local/share/GRIDLOCK 02" : "";
+#else
     return h && *h == '/' ? std::string(h) + "/Library/Application Support/GRIDLOCK 02" : "";
+#endif
   }
   static std::string text(SaveData d) {
     SaveOut o;
@@ -72841,7 +72881,7 @@ struct Front {
     if (!asked) return "";
     if (id == 7) return "The new game takes the place of the saved one.";
     if (id == 5 && !title)
-      return saves.lost          ? "The save file cannot be written on this Mac."
+      return saves.lost          ? "The save file cannot be written on this computer."
              : missions.cur >= 0 ? "The job you are on starts over next time."
                                  : "Next time you start at home, with all you have.";
     return "";
@@ -74086,7 +74126,9 @@ struct Pacer {
   }
 };
 
-#ifndef GAME_TEST
+#ifdef __linux__
+#include "gridlock-linux.inl"
+#elif !defined(GAME_TEST)
 // ---- Cocoa, spoken through the Objective-C runtime --------------------------
 template <class Ret, class... A>
 static Ret msg(id o, const char *s, A... a) {
